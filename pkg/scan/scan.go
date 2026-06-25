@@ -105,6 +105,13 @@ type Scanner struct {
 	ListenHandler        *ListenHandler
 	OnReceive            result.ResultFn
 	workersWg            sync.WaitGroup
+	// cancelWorkers stops the result workers started by StartWorkers. Close
+	// must cancel them itself; otherwise workersWg.Wait below blocks forever
+	// when the caller's context is still alive.
+	cancelWorkers context.CancelFunc
+	// closeOnce makes Close idempotent so a second call does not panic on the
+	// already-niled ListenHandler or double-cancel.
+	closeOnce sync.Once
 	// UDPProbeProvider supplies per-port UDP payloads when the
 	// scanner runs in -uP mode. Keeping it on the Scanner (rather
 	// than as a package-global) lets independent runners coexist in
@@ -216,15 +223,23 @@ func NewScanner(options *Options) (*Scanner, error) {
 
 // Close the scanner and terminate all workers
 func (s *Scanner) Close() error {
-	s.workersWg.Wait()
-	s.ListenHandler.Busy = false
-	s.ListenHandler = nil
+	s.closeOnce.Do(func() {
+		if s.cancelWorkers != nil {
+			s.cancelWorkers()
+		}
+		s.workersWg.Wait()
+		if s.ListenHandler != nil {
+			s.ListenHandler.Release()
+			s.ListenHandler = nil
+		}
+	})
 
 	return nil
 }
 
 // StartWorkers of the scanner
 func (s *Scanner) StartWorkers(ctx context.Context) {
+	ctx, s.cancelWorkers = context.WithCancel(ctx)
 	s.workersWg.Add(3)
 	go func() {
 		defer s.workersWg.Done()
